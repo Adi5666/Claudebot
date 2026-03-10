@@ -431,4 +431,356 @@ async def help_cmd(ctx):
     
     embed.add_field(
         name="ðŸ‘‘ Owner Commands",
-        valu
+        value=f"`setowner` `givecoins` `givegems` `givecreature` `ban`",
+        inline=False
+    )
+    
+    embed.set_thumbnail(url=bot.user.avatar.url if bot.user.avatar else None)
+    
+    await ctx.send(embed=embed)
+
+@bot.command(name='profile', aliases=['p', 'me'])
+async def profile_cmd(ctx, member: discord.Member = None):
+    """View your profile"""
+    member = member or ctx.author
+    user = await get_or_create_user(member.id, member.name)
+    
+    async with aiosqlite.connect('nexus_ultimate.db') as db:
+        async with db.execute('SELECT COUNT(*) FROM user_creatures WHERE user_id = ?', (member.id,)) as cursor:
+            total_creatures = (await cursor.fetchone())[0]
+    
+    total_battles = user[10]
+    wins = user[7]
+    win_rate = (wins / total_battles * 100) if total_battles > 0 else 0
+    
+    embed = create_embed(
+        f"ðŸ‘¤ {member.display_name}'s Profile",
+        "",
+        Config.COLOR_PRIMARY
+    )
+    
+    embed.set_thumbnail(url=member.display_avatar.url)
+    
+    embed.add_field(
+        name=f"{Config.EMOJI['coin']} Wealth",
+        value=f"**Coins:** {user[2]:,}\n**Gems:** {user[3]:,}",
+        inline=True
+    )
+    
+    embed.add_field(
+        name=f"{Config.EMOJI['level']} Progress",
+        value=f"**Level:** {user[5]}\n**Prestige:** {user[6]}â˜…",
+        inline=True
+    )
+    
+    embed.add_field(
+        name="ðŸ¾ Collection",
+        value=f"**Total:** {total_creatures}\n**Shinies:** âœ¨{user[16]}",
+        inline=True
+    )
+    
+    embed.add_field(
+        name=f"{Config.EMOJI['battle']} Battle Record",
+        value=f"**Wins:** {wins}\n**Losses:** {user[8]}\n**Win Rate:** {win_rate:.1f}%",
+        inline=True
+    )
+    
+    embed.add_field(
+        name=f"{Config.EMOJI['fire']} Streaks",
+        value=f"**Current:** {user[11]}\n**Best:** {user[12]}",
+        inline=True
+    )
+    
+    premium_text = "âœ… Premium" if user[18] else f"âŒ Free"
+    embed.add_field(
+        name=f"{Config.EMOJI['crown']} Premium",
+        value=premium_text,
+        inline=True
+    )
+    
+    await ctx.send(embed=embed)
+
+@bot.command(name='daily')
+@commands.cooldown(1, 86400, commands.BucketType.user)
+async def daily_cmd(ctx):
+    """Claim daily rewards"""
+    user = await get_or_create_user(ctx.author.id)
+    
+    base_coins = random.randint(*Config.DAILY_COINS)
+    base_gems = random.randint(*Config.DAILY_GEMS)
+    
+    multiplier = 2 if user[18] else 1  # Premium bonus
+    
+    final_coins = base_coins * multiplier
+    final_gems = base_gems * multiplier
+    
+    async with aiosqlite.connect('nexus_ultimate.db') as db:
+        await db.execute('''
+            UPDATE users 
+            SET coins = coins + ?, gems = gems + ?, last_daily = ?
+            WHERE user_id = ?
+        ''', (final_coins, final_gems, datetime.now().isoformat(), ctx.author.id))
+        await db.commit()
+    
+    premium_text = "\nâœ¨ **PREMIUM BONUS: 2x REWARDS!** âœ¨" if multiplier == 2 else ""
+    
+    embed = create_embed(
+        "ðŸŽ Daily Reward Claimed!",
+        f"You received your daily rewards!{premium_text}\n\n"
+        f"{Config.EMOJI['coin']} **+{final_coins:,}** Coins\n"
+        f"{Config.EMOJI['gem']} **+{final_gems}** Gems\n\n"
+        f"Come back in 24 hours!",
+        Config.COLOR_SUCCESS
+    )
+    
+    await ctx.send(embed=embed)
+
+@bot.command(name='summon', aliases=['s', 'catch', 'pull'])
+@commands.cooldown(1, 5, commands.BucketType.user)
+async def summon_cmd(ctx):
+    """Summon a creature!"""
+    user = await get_or_create_user(ctx.author.id)
+    cost = Config.SUMMON_COST
+    
+    if user[2] < cost:
+        await ctx.send(embed=create_embed(
+            "âŒ Insufficient Coins!",
+            f"You need {cost} coins to summon!\nYou have: {user[2]:,} coins\n\n"
+            f"Get more with `{Config.PREFIX}daily`!",
+            Config.COLOR_ERROR
+        ))
+        return
+    
+    async with aiosqlite.connect('nexus_ultimate.db') as db:
+        await db.execute('UPDATE users SET coins = coins - ? WHERE user_id = ?', (cost, ctx.author.id))
+        await db.commit()
+    
+    # Roll for rarity
+    roll = random.random() * 100
+    cumulative = 0
+    chosen_rarity = "Common"
+    
+    for rarity, rate in RARITY_RATES.items():
+        cumulative += rate
+        if roll <= cumulative:
+            chosen_rarity = rarity
+            break
+    
+    # Check for shiny
+    is_shiny = random.random() < SHINY_RATE
+    
+    # Get creature of that rarity
+    possible = [cid for cid, data in CREATURES.items() if data['rarity'] == chosen_rarity]
+    creature_id = random.choice(possible) if possible else 1
+    
+    # Add to user
+    db_id = await add_creature_to_user(ctx.author.id, creature_id, level=1, shiny=is_shiny)
+    creature = CREATURES[creature_id]
+    
+    shiny_text = "\nâœ¨ **IT'S SHINY!** âœ¨" if is_shiny else ""
+    
+    embed = create_embed(
+        f"{'âœ¨ ' if is_shiny else ''}ðŸŒŸ SUMMONING COMPLETE!",
+        f"## You summoned **{creature['name']}**!{shiny_text}\n\n"
+        f"**Type:** {creature['type']}/{creature['type2']}\n"
+        f"**Rarity:** {chosen_rarity}\n"
+        f"**Level:** 1",
+        get_rarity_color(chosen_rarity)
+    )
+    
+    embed.add_field(
+        name="ðŸ“Š Base Stats",
+        value=f"{Config.EMOJI['hp']} {creature['hp']} | {Config.EMOJI['sword']} {creature['atk']} | "
+              f"{Config.EMOJI['shield']} {creature['def']} | {Config.EMOJI['speed']} {creature['spd']}",
+        inline=False
+    )
+    
+    embed.set_footer(text=f"Creature ID: #{db_id} | {Config.PREFIX}info {db_id}")
+    
+    await ctx.send(embed=embed)
+
+@bot.command(name='collection', aliases=['c', 'creatures', 'box'])
+async def collection_cmd(ctx, page: int = 1):
+    """View your creature collection"""
+    user = await get_or_create_user(ctx.author.id)
+    
+    async with aiosqlite.connect('nexus_ultimate.db') as db:
+        async with db.execute('''
+            SELECT id, creature_name, level, hp, max_hp, rarity, shiny, is_favorite
+            FROM user_creatures
+            WHERE user_id = ?
+            ORDER BY rarity DESC, level DESC, id DESC
+        ''', (ctx.author.id,)) as cursor:
+            creatures = await cursor.fetchall()
+    
+    if not creatures:
+        await ctx.send(embed=create_embed(
+            "ðŸ“¦ Empty Collection",
+            f"You don't have any creatures yet!\n\nUse `{Config.PREFIX}start` to begin!",
+            Config.COLOR_WARNING
+        ))
+        return
+    
+    per_page = 10
+    total_pages = (len(creatures) + per_page - 1) // per_page
+    page = max(1, min(page, total_pages))
+    
+    start_idx = (page - 1) * per_page
+    end_idx = start_idx + per_page
+    page_creatures = creatures[start_idx:end_idx]
+    
+    embed = create_embed(
+        f"ðŸ“¦ {ctx.author.display_name}'s Collection",
+        f"Total: {len(creatures)} creatures | Page {page}/{total_pages}",
+        Config.COLOR_PRIMARY
+    )
+    
+    for cid, name, lvl, hp, max_hp, rarity, shiny, fav in page_creatures:
+        shiny_icon = "âœ¨" if shiny else ""
+        fav_icon = "â­" if fav else ""
+        embed.add_field(
+            name=f"#{cid} {shiny_icon}{fav_icon} {name}",
+            value=f"Lv.{lvl} | {rarity} | {Config.EMOJI['hp']} {hp}/{max_hp}",
+            inline=True
+        )
+    
+    embed.set_footer(text=f"Use {Config.PREFIX}info <id> for details")
+    
+    await ctx.send(embed=embed)
+
+@bot.command(name='info', aliases=['view', 'check'])
+async def info_cmd(ctx, creature_id: int):
+    """View detailed creature info"""
+    async with aiosqlite.connect('nexus_ultimate.db') as db:
+        async with db.execute('''
+            SELECT * FROM user_creatures
+            WHERE id = ? AND user_id = ?
+        ''', (creature_id, ctx.author.id)) as cursor:
+            creature = await cursor.fetchone()
+    
+    if not creature:
+        await ctx.send("âŒ Creature not found in your collection!")
+        return
+    
+    shiny_text = "âœ¨ **SHINY** âœ¨" if creature[17] else ""
+    
+    embed = create_embed(
+        f"#{creature[0]} {creature[3] or creature[2]} {shiny_text}",
+        f"**Level {creature[5]}** | {creature[14]} | {creature[16]}",
+        get_rarity_color(creature[14])
+    )
+    
+    embed.add_field(
+        name="ðŸ“Š Stats",
+        value=f"{Config.EMOJI['hp']} HP: {creature[7]}/{creature[8]}\n"
+              f"{Config.EMOJI['sword']} Attack: {creature[9]}\n"
+              f"{Config.EMOJI['shield']} Defense: {creature[10]}\n"
+              f"{Config.EMOJI['speed']} Speed: {creature[11]}",
+        inline=True
+    )
+    
+    embed.add_field(
+        name="ðŸ§¬ Genetics",
+        value=f"**Nature:** {creature[15]}\n"
+              f"**Gender:** {creature[17]}\n"
+              f"**IVs:** HP:{creature[18]} ATK:{creature[19]} DEF:{creature[20]} SPD:{creature[21]}",
+        inline=True
+    )
+    
+    embed.add_field(
+        name=f"{Config.EMOJI['battle']} Battle Record",
+        value=f"**Battles:** {creature[22]}\n**Wins:** {creature[23]}\n**Losses:** {creature[24]}",
+        inline=False
+    )
+    
+    await ctx.send(embed=embed)
+
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+#                        OWNER COMMANDS
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+
+@bot.command(name='givecoins')
+async def givecoins_cmd(ctx, member: discord.Member, amount: int):
+    """Give coins to a user"""
+    async with aiosqlite.connect('nexus_ultimate.db') as db:
+        async with db.execute('SELECT role FROM bot_staff WHERE user_id = ?', (ctx.author.id,)) as cursor:
+            staff = await cursor.fetchone()
+            if not staff or staff[0] != 'owner':
+                await ctx.send("âŒ Owner permission required!")
+                return
+        
+        await db.execute('UPDATE users SET coins = coins + ? WHERE user_id = ?', (amount, member.id))
+        await db.commit()
+    
+    await ctx.send(embed=create_embed(
+        "âœ… Coins Given",
+        f"Gave {Config.EMOJI['coin']} **{amount:,}** coins to {member.mention}!",
+        Config.COLOR_SUCCESS
+    ))
+
+@bot.command(name='givegems')
+async def givegems_cmd(ctx, member: discord.Member, amount: int):
+    """Give gems to a user"""
+    async with aiosqlite.connect('nexus_ultimate.db') as db:
+        async with db.execute('SELECT role FROM bot_staff WHERE user_id = ?', (ctx.author.id,)) as cursor:
+            staff = await cursor.fetchone()
+            if not staff or staff[0] != 'owner':
+                await ctx.send("âŒ Owner permission required!")
+                return
+        
+        await db.execute('UPDATE users SET gems = gems + ? WHERE user_id = ?', (amount, member.id))
+        await db.commit()
+    
+    await ctx.send(embed=create_embed(
+        "âœ… Gems Given",
+        f"Gave {Config.EMOJI['gem']} **{amount}** gems to {member.mention}!",
+        Config.COLOR_SUCCESS
+    ))
+
+@bot.command(name='givecreature')
+async def givecreature_cmd(ctx, member: discord.Member, creature_id: int, level: int = 1, shiny: str = "no"):
+    """Give a creature to a user"""
+    async with aiosqlite.connect('nexus_ultimate.db') as db:
+        async with db.execute('SELECT role FROM bot_staff WHERE user_id = ?', (ctx.author.id,)) as cursor:
+            staff = await cursor.fetchone()
+            if not staff or staff[0] != 'owner':
+                await ctx.send("âŒ Owner permission required!")
+                return
+    
+    if creature_id not in CREATURES:
+        await ctx.send(f"âŒ Invalid creature ID! Use 1-{max(CREATURES.keys())}")
+        return
+    
+    is_shiny = shiny.lower() in ['yes', 'y', 'true', '1']
+    db_id = await add_creature_to_user(member.id, creature_id, level, is_shiny)
+    creature = CREATURES[creature_id]
+    
+    await ctx.send(embed=create_embed(
+        "âœ… Creature Given",
+        f"Gave **{creature['name']}** (Lv.{level}{'âœ¨' if is_shiny else ''}) to {member.mention}!\nCreature ID: #{db_id}",
+        Config.COLOR_SUCCESS
+    ))
+
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+#                           RUN BOT
+# â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+
+if __name__ == "__main__":
+    TOKEN = os.getenv('DISCORD_BOT_TOKEN')
+    if not TOKEN or TOKEN == 'YOUR_TOKEN_HERE':
+        print("\nâŒ ERROR: DISCORD_BOT_TOKEN not set!")
+        print("\nIn Render Dashboard:")
+        print("1. Go to your service")
+        print("2. Environment â†’ Add Environment Variable")
+        print("3. Key: DISCORD_BOT_TOKEN")
+        print("4. Value: Your Discord bot token")
+        sys.exit(1)
+    
+    try:
+        bot.run(TOKEN)
+    except Exception as e:
+        print(f"\nâŒ FATAL ERROR: {e}")
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
+    
